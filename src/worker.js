@@ -273,6 +273,15 @@ async function handle(request, env, ctx, path) {
     return json(await configFor(db, await getSettings(db)));
   }
 
+  if (path === '/api/manager/pin') {
+    const newPin = String(b.newPin == null ? '' : b.newPin);
+    if (!/^\d{6,12}$/.test(newPin)) return json({ ok: false, error: 'Use 6 to 12 digits for the new manager PIN.' });
+    const salt = await getSalt(db, s);
+    await setSetting(db, 'manager_hash', await hashPin(salt, newPin));
+    await db.prepare("DELETE FROM throttle WHERE key = 'manager'").run();
+    return json({ ok: true });
+  }
+
   if (path === '/api/manager/export') {
     const n = nowIn(s.tz);
     const from = validDate(b.from) ? b.from : n.date;

@@ -150,6 +150,15 @@
             <p class="hint">If set, every report is also added to your Google Sheet. See the README for the one-time setup.</p></div>
           <button class="primary" id="btnSaveS">Save settings</button>
         </div>
+        <div class="card">
+          <h2>Change manager PIN</h2>
+          <div class="field"><label for="np1">New manager PIN (6 to 12 digits)</label>
+            <input id="np1" type="password" inputmode="numeric" autocomplete="off" maxlength="12"></div>
+          <div class="field"><label for="np2">Type the new PIN again</label>
+            <input id="np2" type="password" inputmode="numeric" autocomplete="off" maxlength="12"></div>
+          <button class="primary" id="btnPin">Change PIN</button>
+          <p class="hint">The old PIN stops working right away. The new PIN cannot be recovered if forgotten.</p>
+        </div>
       </div>
     </div>
     <button class="link" id="btnBack">Back to worker sign-in</button>
@@ -401,6 +410,15 @@
   $('btnSaveS').onclick = function () {
     mgr('settings', { start: $('sStart').value, end: $('sEnd').value, lunch: $('sLunch').value, sheetUrl: $('sSheet').value })
       .then(function (r) { if (r) { say('Settings saved.', 'ok'); renderConfig(r); } });
+  };
+  $('btnPin').onclick = function () {
+    var a = $('np1').value, b = $('np2').value;
+    if (!/^[0-9]{6,12}$/.test(a)) { say('Use 6 to 12 digits for the new manager PIN.'); return; }
+    if (a !== b) { say('The two PINs do not match.'); return; }
+    mgr('pin', { newPin: a }).then(function (r) {
+      if (!r) return;
+      mgrPin = a; $('np1').value = ''; $('np2').value = ''; say('Manager PIN changed.', 'ok');
+    });
   };
   $('btnExport').onclick = function () {
     say('Preparing...', 'ok');
