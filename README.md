@@ -18,7 +18,7 @@ If the deploy says the database is missing an id: create a D1 database named `wo
 1. Open the app and tap **Manager view**.
 2. Choose a manager PIN (6 to 12 digits). The first person to do this owns the manager view, so do it straight away. You can change it later under **Settings > Change manager PIN**, but a forgotten PIN cannot be recovered.
 3. In **Workers**, add each worker with a 4 to 8 digit PIN and tell them their PIN.
-4. In **Settings**, check the work day. The default is 8 AM to 5 PM with lunch at 12, Philippine time.
+4. In **Settings**, check the work day. The default is 8 AM to 5 PM with lunch at 12, US Central Time.
 5. Send workers the link and have them add it to their home screen.
 
 ## Day to day

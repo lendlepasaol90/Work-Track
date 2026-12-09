@@ -1,6 +1,6 @@
 // Hourly Work Log - Cloudflare Worker API. Data lives in the D1 database bound as DB.
 
-const DEFAULT_TZ = 'Asia/Manila';
+const DEFAULT_TZ = 'America/Chicago'; // US Central Time
 const MAX_TEXT = 2000;
 const MAX_FAILS = 5;
 const LOCK_MS = 10 * 60 * 1000;
