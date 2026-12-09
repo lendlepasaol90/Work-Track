@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="theme-color" content="#0b6e4f">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="icon" href="/icon-192.png">
 <title>Hourly Work Log</title>
 <style>
   :root { --ink:#16202a; --muted:#5d6b78; --line:#d9e0e6; --bg:#f3f5f7; --card:#fff;
@@ -61,6 +64,9 @@
   .wrow { display:flex; align-items:center; gap:8px; padding:8px 0; border-top:1px solid var(--line); }
   .wrow span { flex:1; min-width:0; overflow-wrap:anywhere; }
   .two { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .check { display:flex; align-items:center; gap:10px; font-weight:400; margin:14px 0 0; }
+  .check input { width:24px; height:24px; flex:none; padding:0; }
+  button.out { background:#fff; color:var(--bad); border-color:var(--bad); }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -81,6 +87,13 @@
   </section>
 
   <section id="vMain" hidden>
+    <div class="card">
+      <p class="wname" id="clockState">Clocked out</p>
+      <p class="count" id="clockTimes"></p>
+      <button class="primary" id="btnClock">Clock in</button>
+      <label class="check" for="alarm"><input type="checkbox" id="alarm"> Remind me every hour while I am clocked in</label>
+      <p class="hint" id="alarmHint" hidden></p>
+    </div>
     <div class="card">
       <label>Which hour are you reporting?</label>
       <div class="chips" id="chips"></div>
@@ -150,6 +163,7 @@
           </div>
           <button class="primary" id="btnExport">Download spreadsheet (CSV)</button>
           <p class="hint">The file opens in Google Sheets or Excel. Give it to Claude or ChatGPT to write up the logs.</p>
+          <button id="btnSheet" style="width:100%">Download clock in / out times (CSV)</button>
         </div>
       </div>
 
@@ -216,7 +230,17 @@
   function needsReport(b) {
     return b.state === 'missing' || b.state === 'current' || (b.state === 'partial' && openParts(b).length > 0);
   }
+  function renderClock() {
+    var c = day.clock || { in: false, shifts: [] };
+    $('clockState').textContent = c.in ? 'Clocked in since ' + c.since : 'You are clocked out';
+    var past = c.shifts.filter(function (x) { return x.out; }).map(function (x) { return x.in + ' - ' + x.out; });
+    $('clockTimes').textContent = past.length ? 'Earlier today: ' + past.join(', ') : '';
+    $('clockTimes').hidden = !past.length;
+    $('btnClock').textContent = c.in ? 'Clock out' : 'Clock in';
+    $('btnClock').className = c.in ? 'primary out' : 'primary';
+  }
   function renderDay() {
+    renderClock();
     $('sub').textContent = day.name + ' - ' + day.dateLabel;
     var box = $('chips'); box.textContent = '';
     var cur = day.blocks.filter(function (b) { return b.hour === sel; })[0];
@@ -284,7 +308,7 @@
       say((r && r.error) || 'Something went wrong.'); return false;
     }
     day = r; if (!quiet) say('');
-    show('vMain'); renderDay(); return true;
+    show('vMain'); renderDay(); initAlarm(); return true;
   }
   function login(name, pin) {
     if (busy) return;
@@ -297,7 +321,72 @@
   }
   $('btnLogin').onclick = function () { login($('who').value, $('pin').value); };
   $('pin').onkeydown = function (e) { if (e.key === 'Enter') $('btnLogin').click(); };
+  $('btnClock').onclick = function () {
+    if (busy || !me || !day) return;
+    var going = day.clock && day.clock.in ? 'out' : 'in';
+    busy = true; $('btnClock').disabled = true;
+    api('/api/clock', { name: me.name, pin: me.pin, action: going }).then(function (r) {
+      $('btnClock').disabled = false;
+      if (gotDay(r, true)) say(going === 'in' ? 'You are clocked in.' : 'You are clocked out.', 'ok');
+    }, function () { $('btnClock').disabled = false; fail(); });
+  };
+
+  /* ----- hourly reminder (phone notification) ----- */
+  var pushOK = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+  var swReg = null, alarmReady = false;
+  function alarmHint(t) { $('alarmHint').textContent = t || ''; $('alarmHint').hidden = !t; }
+  function keyBytes(k) {
+    var raw = atob(k.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((k.length + 3) % 4));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  function initAlarm() {
+    if (alarmReady) return; alarmReady = true;
+    if (!pushOK) {
+      $('alarm').disabled = true;
+      alarmHint('Reminders are not available in this browser. On iPhone: tap Share, then "Add to Home Screen", and open the app from that icon.');
+      return;
+    }
+    navigator.serviceWorker.register('/sw.js').then(function (reg) {
+      swReg = reg; return reg.pushManager.getSubscription();
+    }).then(function (sub) {
+      $('alarm').checked = !!sub;
+      if (sub && me) api('/api/push/subscribe', { name: me.name, pin: me.pin, endpoint: sub.endpoint }).catch(function () {});
+    }).catch(function () { $('alarm').disabled = true; alarmHint('Reminders are not available on this phone.'); });
+  }
+  function alarmOff(creds) {
+    if (!swReg) return Promise.resolve();
+    return swReg.pushManager.getSubscription().then(function (sub) {
+      if (!sub) return;
+      var done = function () { return sub.unsubscribe(); };
+      return api('/api/push/unsubscribe', { name: creds.name, pin: creds.pin, endpoint: sub.endpoint }).then(done, done);
+    }).catch(function () {});
+  }
+  $('alarm').onchange = function () {
+    var box = $('alarm');
+    if (!me || !swReg) { box.checked = false; return; }
+    if (!box.checked) { alarmOff(me).then(function () { alarmHint(''); }); return; }
+    box.disabled = true;
+    Notification.requestPermission().then(function (perm) {
+      if (perm !== 'granted') throw new Error('blocked');
+      return swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(day.vapidKey) });
+    }).then(function (sub) {
+      return api('/api/push/subscribe', { name: me.name, pin: me.pin, endpoint: sub.endpoint });
+    }).then(function (r) {
+      box.disabled = false;
+      if (!r || !r.ok) throw new Error('server');
+      alarmHint('You will get a notification at the start of each hour while you are clocked in. Keep your phone sound on.');
+    }).catch(function (e) {
+      box.disabled = false; box.checked = false;
+      alarmHint(e && e.message === 'blocked'
+        ? 'Notifications are blocked for this app. Allow them in your phone settings, then try again.'
+        : 'Could not turn on reminders on this phone.');
+    });
+  };
+
   $('btnOut').onclick = function () {
+    if (me) { alarmOff(me); $('alarm').checked = false; alarmHint(''); }
     stopMic(); me = null; day = null; sel = null; selPart = null; chosen = {}; save(null); $('pin').value = ''; $('txt').value = ''; say('');
     $('sub').textContent = 'Sign in to report your hours.'; show('vLogin');
   };
@@ -379,6 +468,7 @@
       var miss = w.cells.filter(function (c) { return c.state === 'missing'; }).length;
       var part = w.cells.filter(function (c) { return c.state === 'partial'; }).length;
       card.appendChild(el('p', 'count', done + ' of ' + w.cells.length + ' hours reported' + (part ? ', ' + part + ' partly' : '') + (miss ? ', ' + miss + ' missing' : '')));
+      if (w.clock && w.clock.length) card.appendChild(el('p', 'count', 'Clock: ' + w.clock.join(', ')));
       var dots = el('div', 'dots');
       w.cells.forEach(function (c) {
         dots.appendChild(el('span', 'dot ' + c.state, c.label.split(' - ')[0] + (c.state === 'missing' ? ' missing' : c.state === 'partial' ? ' partly' : '')));
@@ -479,19 +569,21 @@
       mgrPin = a; $('np1').value = ''; $('np2').value = ''; say('Manager PIN changed.', 'ok');
     });
   };
-  $('btnExport').onclick = function () {
+  function download(path, prefix, noun) {
     say('Preparing...', 'ok');
-    mgr('export', { from: $('xfrom').value, to: $('xto').value }).then(function (r) {
+    mgr(path, { from: $('xfrom').value, to: $('xto').value }).then(function (r) {
       if (!r) return;
-      if (!r.count) { say('No reports in those dates.'); return; }
+      if (!r.count) { say('No ' + noun + ' in those dates.'); return; }
       var a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([r.csv], { type: 'text/csv;charset=utf-8' }));
-      a.download = 'work-log_' + r.from + '_to_' + r.to + '.csv';
+      a.download = prefix + '_' + r.from + '_to_' + r.to + '.csv';
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
-      say('Downloaded ' + r.count + ' reports.', 'ok');
+      say('Downloaded ' + r.count + ' ' + noun + '.', 'ok');
     });
-  };
+  }
+  $('btnExport').onclick = function () { download('export', 'work-log', 'reports'); };
+  $('btnSheet').onclick = function () { download('timesheet', 'clock-times', 'clock records'); };
   $('btnBack').onclick = function () {
     mgrPin = ''; $('mpin').value = ''; $('mgrLogin').hidden = false; $('mgrBody').hidden = true; say('');
     $('sub').textContent = 'Sign in to report your hours.';

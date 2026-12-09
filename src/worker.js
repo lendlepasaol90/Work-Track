@@ -21,6 +21,9 @@ async function ensureSchema(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS workers (name TEXT PRIMARY KEY, pin_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)'),
     db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS throttle (key TEXT PRIMARY KEY, n INTEGER NOT NULL, ts INTEGER NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS shifts (id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, date TEXT NOT NULL, in_ms INTEGER NOT NULL, out_ms INTEGER)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS shifts_date ON shifts (date)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, worker TEXT NOT NULL, created INTEGER NOT NULL)'),
   ]);
   // Added later: 0 = whole hour, 1 to 4 = which 15 minutes of the hour.
   try { await db.prepare('ALTER TABLE entries ADD COLUMN part INTEGER NOT NULL DEFAULT 0').run(); } catch (e) { /* already there */ }
@@ -43,6 +46,7 @@ async function getSettings(db) {
     managerHash: m.manager_hash || '',
     salt: m.salt || '',
     sheetUrl: m.sheet_url || '',
+    raw: m,
   };
 }
 
@@ -128,6 +132,97 @@ function nowIn(tz) {
   };
 }
 
+/* ---------- clock in / out ---------- */
+
+const fmtTime = (ms, tz) =>
+  new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: '2-digit' }).format(new Date(ms));
+
+// A worker is clocked in when they have an open shift that started today.
+async function clockFor(db, s, name, date) {
+  const { results } = await db.prepare('SELECT in_ms, out_ms FROM shifts WHERE worker = ?1 AND date = ?2 ORDER BY id')
+    .bind(name, date).all();
+  const open = results.find((r) => r.out_ms == null);
+  return {
+    in: !!open,
+    since: open ? fmtTime(open.in_ms, s.tz) : '',
+    shifts: results.map((r) => ({ in: fmtTime(r.in_ms, s.tz), out: r.out_ms == null ? '' : fmtTime(r.out_ms, s.tz) })),
+  };
+}
+
+/* ---------- hourly reminders (web push, no message body so nothing needs encrypting) ---------- */
+
+const PUSH_HOSTS = /^(fcm\.googleapis\.com|android\.googleapis\.com|updates\.push\.services\.mozilla\.com|[a-z0-9-]+\.push\.apple\.com|[a-z0-9.-]+\.notify\.windows\.com)$/;
+
+function pushEndpointOk(v) {
+  try {
+    const u = new URL(String(v));
+    return u.protocol === 'https:' && PUSH_HOSTS.test(u.hostname) && String(v).length < 1000;
+  } catch (e) { return false; }
+}
+
+const b64u = (buf) =>
+  btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64uText = (t) => b64u(new TextEncoder().encode(t));
+
+async function getVapid(db, s) {
+  let pub = s.raw.vapid_public;
+  let jwk = s.raw.vapid_private;
+  if (!pub || !jwk) {
+    const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    const newPub = b64u(await crypto.subtle.exportKey('raw', kp.publicKey));
+    const newJwk = JSON.stringify(await crypto.subtle.exportKey('jwk', kp.privateKey));
+    await db.batch([
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('vapid_public', ?1)").bind(newPub),
+      db.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('vapid_private', ?1)").bind(newJwk),
+    ]);
+    const { results } = await db.prepare("SELECT key, value FROM settings WHERE key IN ('vapid_public', 'vapid_private')").all();
+    for (const r of results) { if (r.key === 'vapid_public') pub = r.value; else jwk = r.value; }
+    s.raw.vapid_public = pub; s.raw.vapid_private = jwk;
+  }
+  return { pub, jwk: JSON.parse(jwk) };
+}
+
+async function vapidAuth(endpoint, vapid, subject) {
+  const head = b64uText(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const body = b64uText(JSON.stringify({
+    aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: subject,
+  }));
+  const key = await crypto.subtle.importKey('jwk', vapid.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(head + '.' + body));
+  return 'vapid t=' + head + '.' + body + '.' + b64u(sig) + ', k=' + vapid.pub;
+}
+
+async function sendReminder(db, endpoint, vapid, subject) {
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { Authorization: await vapidAuth(endpoint, vapid, subject), TTL: '1800', Urgency: 'high', 'Content-Length': '0' },
+    });
+    if (res.status === 404 || res.status === 410) {
+      await db.prepare('DELETE FROM push_subs WHERE endpoint = ?1').bind(endpoint).run(); // phone unsubscribed
+    }
+    return res.status;
+  } catch (e) { return 0; }
+}
+
+// Runs at the start of every hour: remind everyone who is clocked in and asked for reminders.
+async function remindClockedIn(env) {
+  const db = env.DB;
+  if (!db) return { sent: 0 };
+  await ensureSchema(db);
+  const s = await getSettings(db);
+  const n = nowIn(s.tz);
+  const { results } = await db.prepare(
+    'SELECT DISTINCT p.endpoint FROM push_subs p JOIN shifts sh ON sh.worker = p.worker ' +
+    'JOIN workers w ON w.name = p.worker AND w.active = 1 WHERE sh.date = ?1 AND sh.out_ms IS NULL'
+  ).bind(n.date).all();
+  if (!results.length) return { sent: 0 };
+  const vapid = await getVapid(db, s);
+  const subject = s.raw.origin || 'https://workers.cloudflare.com';
+  const statuses = await Promise.all(results.map((r) => sendReminder(db, r.endpoint, vapid, subject)));
+  return { sent: results.length, statuses };
+}
+
 const cleanName = (v) => String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
 const validPin = (v) => /^\d{4,8}$/.test(String(v == null ? '' : v));
 const validDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v == null ? '' : v));
@@ -176,7 +271,8 @@ async function dayFor(db, s, name) {
     const state = hourState(b.hour, texts.length, quarters.filter((q) => q.texts.length).length, n, n.date);
     return { hour: b.hour, label: b.label, state, texts, quarters };
   });
-  return { ok: true, name, date: n.date, dateLabel: n.dateLabel, blocks };
+  const vapid = await getVapid(db, s);
+  return { ok: true, name, date: n.date, dateLabel: n.dateLabel, blocks, clock: await clockFor(db, s, name, n.date), vapidKey: vapid.pub };
 }
 
 async function configFor(db, s) {
@@ -214,6 +310,34 @@ async function handle(request, env, ctx, path) {
   if (path === '/api/day') {
     const c = await checkWorker(db, s, b.name, b.pin);
     return json(c.ok ? await dayFor(db, s, c.name) : c);
+  }
+
+  if (path === '/api/clock') {
+    const c = await checkWorker(db, s, b.name, b.pin);
+    if (!c.ok) return json(c);
+    const n = nowIn(s.tz);
+    const open = await db.prepare('SELECT id FROM shifts WHERE worker = ?1 AND date = ?2 AND out_ms IS NULL').bind(c.name, n.date).first();
+    if (b.action === 'in') {
+      if (!open) await db.prepare('INSERT INTO shifts (worker, date, in_ms) VALUES (?1, ?2, ?3)').bind(c.name, n.date, Date.now()).run();
+    } else if (b.action === 'out') {
+      if (!open) return json({ ok: false, error: 'You are not clocked in.' });
+      await db.prepare('UPDATE shifts SET out_ms = ?1 WHERE id = ?2').bind(Date.now(), open.id).run();
+    } else return json({ ok: false, error: 'Bad request.' }, 400);
+    return json(await dayFor(db, s, c.name));
+  }
+
+  if (path === '/api/push/subscribe' || path === '/api/push/unsubscribe') {
+    const c = await checkWorker(db, s, b.name, b.pin);
+    if (!c.ok) return json(c);
+    if (!pushEndpointOk(b.endpoint)) return json({ ok: false, error: 'This phone cannot receive reminders.' });
+    if (path === '/api/push/unsubscribe') {
+      await db.prepare('DELETE FROM push_subs WHERE endpoint = ?1 AND worker = ?2').bind(b.endpoint, c.name).run();
+    } else {
+      await db.prepare('INSERT INTO push_subs (endpoint, worker, created) VALUES (?1, ?2, ?3) ON CONFLICT(endpoint) DO UPDATE SET worker = ?2')
+        .bind(b.endpoint, c.name, Date.now()).run();
+      await setSetting(db, 'origin', new URL(request.url).origin);
+    }
+    return json({ ok: true });
   }
 
   if (path === '/api/submit') {
@@ -265,8 +389,12 @@ async function handle(request, env, ctx, path) {
     const names = cfg.workers.slice();
     for (const e of results) if (!names.includes(e.worker)) names.push(e.worker);
     const blocks = blocksFor(s);
+    const sh = await db.prepare('SELECT worker, in_ms, out_ms FROM shifts WHERE date = ?1 ORDER BY id').bind(date).all();
+    for (const r of sh.results) if (!names.includes(r.worker)) names.push(r.worker);
     const rows = names.map((name) => ({
       name,
+      clock: sh.results.filter((r) => r.worker === name)
+        .map((r) => fmtTime(r.in_ms, s.tz) + ' - ' + (r.out_ms == null ? (date === n.date ? 'still clocked in' : 'no clock out') : fmtTime(r.out_ms, s.tz))),
       cells: blocks.map((bl) => {
         const mine = results.filter((e) => e.worker === name && e.hour === bl.hour);
         const entries = mine.map((e) => ({ label: slotLabel(e.hour, e.part), text: e.text }));
@@ -334,10 +462,29 @@ async function handle(request, env, ctx, path) {
     return json({ ok: true, from, to, count: results.length, csv: '﻿' + lines.join('\r\n') + '\r\n' });
   }
 
+  if (path === '/api/manager/timesheet') {
+    const n = nowIn(s.tz);
+    const from = validDate(b.from) ? b.from : n.date;
+    const to = validDate(b.to) ? b.to : n.date;
+    const { results } = await db.prepare('SELECT worker, date, in_ms, out_ms FROM shifts WHERE date >= ?1 AND date <= ?2 ORDER BY date, worker COLLATE NOCASE, id')
+      .bind(from, to).all();
+    const lines = [['Date', 'Worker', 'Clock in', 'Clock out', 'Hours'].map(csvCell).join(',')];
+    for (const r of results) {
+      const done = r.out_ms != null;
+      lines.push([r.date, r.worker, fmtTime(r.in_ms, s.tz), done ? fmtTime(r.out_ms, s.tz) : 'no clock out',
+        done ? ((r.out_ms - r.in_ms) / 3600000).toFixed(2) : ''].map(csvCell).join(','));
+    }
+    return json({ ok: true, from, to, count: results.length, csv: '\ufeff' + lines.join('\r\n') + '\r\n' });
+  }
+
   return json({ ok: false, error: 'Not found.' }, 404);
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(remindClockedIn(env).catch((e) => console.error(e)));
+  },
+
   async fetch(request, env, ctx) {
     const path = new URL(request.url).pathname;
     if (!path.startsWith('/api/')) {
