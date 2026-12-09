@@ -22,6 +22,8 @@ async function ensureSchema(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS throttle (key TEXT PRIMARY KEY, n INTEGER NOT NULL, ts INTEGER NOT NULL)'),
   ]);
+  // Added later: 0 = whole hour, 1 to 4 = which 15 minutes of the hour.
+  try { await db.prepare('ALTER TABLE entries ADD COLUMN part INTEGER NOT NULL DEFAULT 0').run(); } catch (e) { /* already there */ }
   schemaReady = true;
 }
 
@@ -81,6 +83,27 @@ function h12(h) {
   return n + (hh < 12 ? ' AM' : ' PM');
 }
 
+function clock(h, m) {
+  const hh = h % 24;
+  const n = hh % 12 === 0 ? 12 : hh % 12;
+  return n + ':' + String(m).padStart(2, '0') + (hh < 12 ? ' AM' : ' PM');
+}
+
+// part 0 = the whole hour, 1 to 4 = a 15 minute slot inside it
+function slotLabel(hour, part) {
+  if (!part) return h12(hour) + ' - ' + h12(hour + 1);
+  const end = part === 4 ? clock(hour + 1, 0) : clock(hour, part * 15);
+  return clock(hour, (part - 1) * 15) + ' - ' + end;
+}
+
+function hourState(hour, fullCount, quartersDone, n, date) {
+  const today = date === n.date;
+  if (date > n.date || (today && hour > n.hour)) return 'future';
+  if (fullCount || quartersDone === 4) return 'done';
+  if (quartersDone) return 'partial';
+  return today && hour === n.hour ? 'current' : 'missing';
+}
+
 function blocksFor(s) {
   const out = [];
   for (let h = s.start; h < s.end; h++) {
@@ -99,6 +122,7 @@ function nowIn(tz) {
   return {
     date: parts.year + '-' + parts.month + '-' + parts.day,
     hour: parseInt(parts.hour, 10) % 24,
+    minute: parseInt(parts.minute, 10),
     stamp: parts.year + '-' + parts.month + '-' + parts.day + ' ' + parts.hour + ':' + parts.minute,
     dateLabel: new Intl.DateTimeFormat('en-US', { timeZone: tz, weekday: 'long', month: 'short', day: 'numeric' }).format(d),
   };
@@ -135,12 +159,22 @@ async function checkManager(db, s, pin) {
 
 async function dayFor(db, s, name) {
   const n = nowIn(s.tz);
-  const { results } = await db.prepare('SELECT hour, text FROM entries WHERE date = ?1 AND worker = ?2 ORDER BY id')
+  const { results } = await db.prepare('SELECT hour, part, text FROM entries WHERE date = ?1 AND worker = ?2 ORDER BY id')
     .bind(n.date, name).all();
   const blocks = blocksFor(s).map((b) => {
-    const texts = results.filter((e) => e.hour === b.hour).map((e) => e.text);
-    const state = b.hour > n.hour ? 'future' : texts.length ? 'done' : b.hour === n.hour ? 'current' : 'missing';
-    return { hour: b.hour, label: b.label, state, texts };
+    const mine = results.filter((e) => e.hour === b.hour);
+    const texts = mine.filter((e) => !e.part).map((e) => e.text);
+    const quarters = [1, 2, 3, 4].map((part) => {
+      const qt = mine.filter((e) => e.part === part).map((e) => e.text);
+      const startMin = (part - 1) * 15;
+      let state = 'missing';
+      if (qt.length) state = 'done';
+      else if (b.hour > n.hour || (b.hour === n.hour && startMin > n.minute)) state = 'future';
+      else if (b.hour === n.hour && n.minute < startMin + 15) state = 'current';
+      return { part, label: slotLabel(b.hour, part), state, texts: qt };
+    });
+    const state = hourState(b.hour, texts.length, quarters.filter((q) => q.texts.length).length, n, n.date);
+    return { hour: b.hour, label: b.label, state, texts, quarters };
   });
   return { ok: true, name, date: n.date, dateLabel: n.dateLabel, blocks };
 }
@@ -190,16 +224,19 @@ async function handle(request, env, ctx, path) {
     const block = blocksFor(s).find((x) => x.hour === hour);
     if (!block) return json({ ok: false, error: 'That hour is not part of the work day.' });
     if (hour > n.hour) return json({ ok: false, error: 'That hour has not started yet.' });
+    const part = b.part == null || b.part === '' ? 0 : parseInt(b.part, 10);
+    if (![0, 1, 2, 3, 4].includes(part)) return json({ ok: false, error: 'Pick a time slot.' });
+    if (part && hour === n.hour && (part - 1) * 15 > n.minute) return json({ ok: false, error: 'That 15 minutes has not started yet.' });
     let text = String(b.text == null ? '' : b.text).replace(/\s+/g, ' ').trim();
     if (!text) return json({ ok: false, error: 'Say or type what you worked on first.' });
     if (text.length > MAX_TEXT) text = text.slice(0, MAX_TEXT);
-    await db.prepare('INSERT INTO entries (ts, date, hour, worker, text) VALUES (?1, ?2, ?3, ?4, ?5)')
-      .bind(n.stamp, n.date, hour, c.name, text).run();
+    await db.prepare('INSERT INTO entries (ts, date, hour, part, worker, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)')
+      .bind(n.stamp, n.date, hour, part, c.name, text).run();
     if (s.sheetUrl) {
       ctx.waitUntil(fetch(s.sheetUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ submittedAt: n.stamp, date: n.date, block: block.label, worker: c.name, report: text }),
+        body: JSON.stringify({ submittedAt: n.stamp, date: n.date, block: slotLabel(hour, part), worker: c.name, report: text }),
       }).catch(() => {}));
     }
     return json(await dayFor(db, s, c.name));
@@ -223,7 +260,7 @@ async function handle(request, env, ctx, path) {
   if (path === '/api/manager/board') {
     const n = nowIn(s.tz);
     const date = validDate(b.date) ? b.date : n.date;
-    const { results } = await db.prepare('SELECT hour, worker, text FROM entries WHERE date = ?1 ORDER BY id').bind(date).all();
+    const { results } = await db.prepare('SELECT hour, part, worker, text FROM entries WHERE date = ?1 ORDER BY part, id').bind(date).all();
     const cfg = await configFor(db, s);
     const names = cfg.workers.slice();
     for (const e of results) if (!names.includes(e.worker)) names.push(e.worker);
@@ -231,9 +268,11 @@ async function handle(request, env, ctx, path) {
     const rows = names.map((name) => ({
       name,
       cells: blocks.map((bl) => {
-        const texts = results.filter((e) => e.worker === name && e.hour === bl.hour).map((e) => e.text);
-        const state = texts.length ? 'done' : date > n.date || (date === n.date && bl.hour >= n.hour) ? 'future' : 'missing';
-        return { label: bl.label, state, texts };
+        const mine = results.filter((e) => e.worker === name && e.hour === bl.hour);
+        const entries = mine.map((e) => ({ label: slotLabel(e.hour, e.part), text: e.text }));
+        const quartersDone = new Set(mine.filter((e) => e.part).map((e) => e.part)).size;
+        const state = hourState(bl.hour, mine.filter((e) => !e.part).length, quartersDone, n, date);
+        return { label: bl.label, state: state === 'current' ? 'future' : state, entries };
       }),
     }));
     return json({ ok: true, date, rows });
@@ -286,11 +325,11 @@ async function handle(request, env, ctx, path) {
     const n = nowIn(s.tz);
     const from = validDate(b.from) ? b.from : n.date;
     const to = validDate(b.to) ? b.to : n.date;
-    const { results } = await db.prepare('SELECT ts, date, hour, worker, text FROM entries WHERE date >= ?1 AND date <= ?2 ORDER BY date, worker COLLATE NOCASE, hour, id')
+    const { results } = await db.prepare('SELECT ts, date, hour, part, worker, text FROM entries WHERE date >= ?1 AND date <= ?2 ORDER BY date, worker COLLATE NOCASE, hour, part, id')
       .bind(from, to).all();
     const lines = [['Submitted at', 'Date', 'Time block', 'Worker', 'Report'].map(csvCell).join(',')];
     for (const e of results) {
-      lines.push([e.ts, e.date, h12(e.hour) + ' - ' + h12(e.hour + 1), e.worker, e.text].map(csvCell).join(','));
+      lines.push([e.ts, e.date, slotLabel(e.hour, e.part), e.worker, e.text].map(csvCell).join(','));
     }
     return json({ ok: true, from, to, count: results.length, csv: '﻿' + lines.join('\r\n') + '\r\n' });
   }

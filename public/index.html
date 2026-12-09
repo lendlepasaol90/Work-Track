@@ -33,7 +33,10 @@
   .chip { padding:10px 8px; font-size:14px; text-align:center; }
   .chip.done { background:var(--done-bg); border-color:#a9d9c3; }
   .chip.missing { background:var(--warn-bg); border-color:#f0c98a; color:var(--warn); }
+  .chip.partial { background:#eef3ff; border-color:#b9c8ee; }
   .chip.future { opacity:.45; }
+  .choice { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  .choice button { min-height:72px; }
   .chip.sel { outline:3px solid var(--brand); outline-offset:1px; }
   .mic { width:100%; min-height:72px; font-size:18px; border:2px solid var(--brand); color:var(--brand); margin-bottom:10px; }
   .mic.on { background:var(--bad); border-color:var(--bad); color:#fff; }
@@ -52,6 +55,7 @@
   .dot { font-size:12px; padding:3px 7px; border-radius:8px; border:1px solid var(--line); }
   .dot.done { background:var(--done-bg); border-color:#a9d9c3; }
   .dot.missing { background:var(--warn-bg); border-color:#f0c98a; color:var(--warn); }
+  .dot.partial { background:#eef3ff; border-color:#b9c8ee; }
   .dot.future { opacity:.45; }
   .entry { font-size:15px; margin:4px 0; }
   .wrow { display:flex; align-items:center; gap:8px; padding:8px 0; border-top:1px solid var(--line); }
@@ -81,7 +85,18 @@
       <label>Which hour are you reporting?</label>
       <div class="chips" id="chips"></div>
     </div>
+    <div class="card" id="choiceCard" hidden>
+      <label id="choiceLabel">How do you want to report this hour?</label>
+      <div class="choice">
+        <button id="btnFull">Full hour</button>
+        <button id="btnQuarter">Every 15 minutes</button>
+      </div>
+    </div>
     <div class="card" id="entryCard">
+      <div id="qWrap" hidden>
+        <label>Which 15 minutes?</label>
+        <div class="chips" id="qchips" style="margin-bottom:14px"></div>
+      </div>
       <label for="txt" id="txtLabel">What did you work on?</label>
       <button class="mic" id="btnMic" hidden>Tap to talk</button>
       <p class="hint" id="micHint">Tap the box, then tap the microphone on your keyboard and talk.</p>
@@ -89,6 +104,7 @@
       <div style="height:10px"></div>
       <button class="primary" id="btnSend">Submit this hour</button>
       <div class="prev" id="prev" hidden></div>
+      <button class="link" id="btnSwitch" hidden>Report this hour a different way</button>
     </div>
     <button class="link" id="btnOut">Not you? Sign out</button>
   </section>
@@ -168,7 +184,7 @@
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };
-  var me = null, day = null, sel = null, busy = false, mgrPin = '', setupNeeded = false;
+  var me = null, day = null, sel = null, selPart = null, chosen = {}, busy = false, mgrPin = '', setupNeeded = false;
 
   function api(path, body) {
     return fetch(path, body === undefined ? {} : {
@@ -195,38 +211,72 @@
   }
 
   /* ----- worker ----- */
+  function openParts(b) { return b.quarters.filter(function (q) { return q.state !== 'future' && !q.texts.length; }); }
+  function usedMode(b) { return b.texts.length ? 'full' : b.quarters.some(function (q) { return q.texts.length; }) ? 'q' : null; }
+  function needsReport(b) {
+    return b.state === 'missing' || b.state === 'current' || (b.state === 'partial' && openParts(b).length > 0);
+  }
   function renderDay() {
     $('sub').textContent = day.name + ' - ' + day.dateLabel;
     var box = $('chips'); box.textContent = '';
     var cur = day.blocks.filter(function (b) { return b.hour === sel; })[0];
     if (!cur || cur.state === 'future') {
-      cur = day.blocks.filter(function (b) { return b.state === 'missing'; })[0] ||
-            day.blocks.filter(function (b) { return b.state === 'current'; })[0] || null;
-      sel = cur ? cur.hour : null;
+      cur = day.blocks.filter(function (b) { return b.state !== 'current' && needsReport(b); })[0] ||
+            day.blocks.filter(function (b) { return needsReport(b); })[0] || null;
+      sel = cur ? cur.hour : null; selPart = null;
     }
     day.blocks.forEach(function (b) {
+      var nq = b.quarters.filter(function (q) { return q.texts.length; }).length;
       var c = el('button', 'chip ' + b.state + (b.hour === sel ? ' sel' : ''),
-        b.label + (b.state === 'done' ? ' (done)' : b.state === 'missing' ? ' (needed)' : ''));
+        b.label + (b.state === 'done' ? ' (done)' : b.state === 'missing' ? ' (needed)' : b.state === 'partial' ? ' (' + nq + ' of 4)' : ''));
       c.disabled = b.state === 'future';
       c.setAttribute('aria-pressed', b.hour === sel ? 'true' : 'false');
-      c.onclick = function () { sel = b.hour; say(''); renderDay(); };
+      c.onclick = function () { stopMic(); sel = b.hour; selPart = null; if (!usedMode(b)) delete chosen[b.hour]; say(''); renderDay(); };
       box.appendChild(c);
     });
-    var card = $('entryCard'), prev = $('prev');
+    var card = $('entryCard'), prev = $('prev'), choice = $('choiceCard');
     if (!cur) {
-      card.hidden = true;
+      card.hidden = true; choice.hidden = true;
       var anyOpen = day.blocks.some(function (b) { return b.state !== 'future'; });
       say(anyOpen ? 'All caught up. Tap an hour above if you want to add more.' : 'The work day has not started yet.', 'ok');
       return;
     }
-    card.hidden = false;
-    $('txtLabel').textContent = 'What did you work on, ' + cur.label + '?';
-    prev.textContent = ''; prev.hidden = !cur.texts.length;
-    if (cur.texts.length) {
-      var h = el('p', '', 'Already submitted for this hour:'); h.style.fontWeight = '600'; prev.appendChild(h);
-      cur.texts.forEach(function (t) { prev.appendChild(el('p', '', t)); });
+    var mode = usedMode(cur) || chosen[cur.hour] || null;
+    if (!mode) {
+      card.hidden = true; choice.hidden = false;
+      $('choiceLabel').textContent = 'How do you want to report ' + cur.label + '?';
+      return;
+    }
+    choice.hidden = true; card.hidden = false;
+    $('btnSwitch').hidden = !!usedMode(cur);
+    var slot = cur;
+    $('qWrap').hidden = mode !== 'q';
+    if (mode === 'q') {
+      slot = cur.quarters.filter(function (q) { return q.part === selPart && q.state !== 'future'; })[0] ||
+             openParts(cur)[0] || cur.quarters.filter(function (q) { return q.state !== 'future'; })[0] || cur.quarters[0];
+      selPart = slot.part;
+      var qb = $('qchips'); qb.textContent = '';
+      cur.quarters.forEach(function (q) {
+        var c = el('button', 'chip ' + q.state + (q.part === selPart ? ' sel' : ''),
+          q.label + (q.state === 'done' ? ' (done)' : q.state === 'missing' ? ' (needed)' : ''));
+        c.disabled = q.state === 'future';
+        c.setAttribute('aria-pressed', q.part === selPart ? 'true' : 'false');
+        c.onclick = function () { stopMic(); selPart = q.part; say(''); renderDay(); };
+        qb.appendChild(c);
+      });
+    } else selPart = 0;
+    $('txtLabel').textContent = 'What did you work on, ' + slot.label + '?';
+    $('btnSend').textContent = mode === 'q' ? 'Submit these 15 minutes' : 'Submit this hour';
+    prev.textContent = ''; prev.hidden = !slot.texts.length;
+    if (slot.texts.length) {
+      var h = el('p', '', 'Already submitted for this time:'); h.style.fontWeight = '600'; prev.appendChild(h);
+      slot.texts.forEach(function (t) { prev.appendChild(el('p', '', t)); });
     }
   }
+  function pick(mode) { if (sel === null) return; chosen[sel] = mode; selPart = null; say(''); renderDay(); }
+  $('btnFull').onclick = function () { pick('full'); };
+  $('btnQuarter').onclick = function () { pick('q'); };
+  $('btnSwitch').onclick = function () { stopMic(); delete chosen[sel]; selPart = null; say(''); renderDay(); };
   function gotDay(r, quiet) {
     busy = false;
     if (!r || !r.ok) {
@@ -248,7 +298,7 @@
   $('btnLogin').onclick = function () { login($('who').value, $('pin').value); };
   $('pin').onkeydown = function (e) { if (e.key === 'Enter') $('btnLogin').click(); };
   $('btnOut').onclick = function () {
-    stopMic(); me = null; day = null; save(null); $('pin').value = ''; $('txt').value = ''; say('');
+    stopMic(); me = null; day = null; sel = null; selPart = null; chosen = {}; save(null); $('pin').value = ''; $('txt').value = ''; say('');
     $('sub').textContent = 'Sign in to report your hours.'; show('vLogin');
   };
   $('btnSend').onclick = function () {
@@ -257,9 +307,17 @@
     if (!t) { say('Say or type what you worked on first.'); return; }
     stopMic();
     busy = true; $('btnSend').disabled = true; say('Sending...', 'ok');
-    api('/api/submit', { name: me.name, pin: me.pin, hour: sel, text: t }).then(function (r) {
+    var sentHour = sel, sentPart = selPart || 0;
+    api('/api/submit', { name: me.name, pin: me.pin, hour: sentHour, part: sentPart, text: t }).then(function (r) {
       $('btnSend').disabled = false;
-      if (gotDay(r, true)) { $('txt').value = ''; renderDay(); if (!$('entryCard').hidden) say('Saved. Thank you.', 'ok'); }
+      if (r && r.ok) {
+        // Move on: next open 15 minutes of the same hour, otherwise the next hour that needs a report.
+        var b = r.blocks.filter(function (x) { return x.hour === sentHour; })[0];
+        selPart = null;
+        if (!(sentPart && b && openParts(b).length)) sel = null;
+        $('txt').value = '';
+      }
+      if (gotDay(r, true)) { if (!$('entryCard').hidden || !$('choiceCard').hidden) say('Saved. Thank you.', 'ok'); }
     }, function () { $('btnSend').disabled = false; fail(); });
   };
   document.addEventListener('visibilitychange', function () {
@@ -319,15 +377,16 @@
       card.appendChild(el('p', 'wname', w.name));
       var done = w.cells.filter(function (c) { return c.state === 'done'; }).length;
       var miss = w.cells.filter(function (c) { return c.state === 'missing'; }).length;
-      card.appendChild(el('p', 'count', done + ' of ' + w.cells.length + ' hours reported' + (miss ? ', ' + miss + ' missing' : '')));
+      var part = w.cells.filter(function (c) { return c.state === 'partial'; }).length;
+      card.appendChild(el('p', 'count', done + ' of ' + w.cells.length + ' hours reported' + (part ? ', ' + part + ' partly' : '') + (miss ? ', ' + miss + ' missing' : '')));
       var dots = el('div', 'dots');
       w.cells.forEach(function (c) {
-        dots.appendChild(el('span', 'dot ' + c.state, c.label.split(' - ')[0] + (c.state === 'missing' ? ' missing' : '')));
+        dots.appendChild(el('span', 'dot ' + c.state, c.label.split(' - ')[0] + (c.state === 'missing' ? ' missing' : c.state === 'partial' ? ' partly' : '')));
       });
       card.appendChild(dots);
       w.cells.forEach(function (c) {
-        c.texts.forEach(function (t) {
-          var p = el('p', 'entry'); p.appendChild(el('b', '', c.label + ': ')); p.appendChild(document.createTextNode(t)); card.appendChild(p);
+        c.entries.forEach(function (t) {
+          var p = el('p', 'entry'); p.appendChild(el('b', '', t.label + ': ')); p.appendChild(document.createTextNode(t.text)); card.appendChild(p);
         });
       });
       box.appendChild(card);

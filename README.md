@@ -23,7 +23,7 @@ If the deploy says the database is missing an id: create a D1 database named `wo
 
 ## Day to day
 
-- **Workers**: hours still needed show in amber. "Tap to talk" appears where the phone's browser supports it (Chrome on Android); otherwise they use the microphone key on the keyboard.
+- **Workers**: tapping an hour asks whether to report the full hour or every 15 minutes. Hours still needed show in amber. "Tap to talk" appears where the phone's browser supports it (Chrome on Android); otherwise they use the microphone key on the keyboard.
 - **Reports tab**: every worker's reports and missing hours for any day.
 - **Export tab**: download a CSV for any date range. It opens in Google Sheets or Excel, and can be handed to Claude or ChatGPT to write up the logs.
 
